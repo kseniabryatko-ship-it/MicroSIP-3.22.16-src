@@ -87,6 +87,20 @@ impl History {
         self.records.clear();
     }
 
+    /// Seconds between the end of the call before `index` (the next older
+    /// one in the list) and the start of this one: how long there was
+    /// between two calls. `None` for the oldest call, when that end was not
+    /// noted (calls of older versions), or when the calls overlap (two
+    /// lines at once).
+    pub fn pause_before(&self, index: usize) -> Option<u64> {
+        let this = self.records.get(index)?;
+        let before = self.records.get(index + 1)?;
+        if before.ended == 0 {
+            return None;
+        }
+        this.time.checked_sub(before.ended)
+    }
+
     /// Missed calls newer than `since` (seconds since 1970).
     pub fn missed_since(&self, since: u64) -> usize {
         self.records
@@ -224,8 +238,9 @@ impl CallRecord {
 
 /// The words of a call table, in the window's language.
 pub struct TableWords<'a> {
-    /// Date, time, end, direction, number, name, length, status, reason.
-    pub headings: [&'a str; 9],
+    /// Date, time, end, pause before, direction, number, name, length,
+    /// status, reason.
+    pub headings: [&'a str; 10],
     /// Outgoing, incoming, missed.
     pub directions: [&'a str; 3],
     /// Answered, not answered, failed.
@@ -247,7 +262,15 @@ impl History {
         let mut text = String::from("\u{feff}");
         text.push_str(&words.headings.map(csv_cell).join(";"));
         text.push_str("\r\n");
-        for record in &self.records {
+        let clock_length = |seconds: u64| {
+            format!(
+                "{}:{:02}:{:02}",
+                seconds / 3_600,
+                seconds % 3_600 / 60,
+                seconds % 60
+            )
+        };
+        for (index, record) in self.records.iter().enumerate() {
             let time = crate::localtime::DateTime::from_unix(record.time, offset);
             let direction = match record.direction {
                 Direction::Outgoing => words.directions[0],
@@ -296,10 +319,15 @@ impl History {
             } else {
                 String::new()
             };
+            let pause = self
+                .pause_before(index)
+                .map(clock_length)
+                .unwrap_or_default();
             let cells = [
                 date(&time),
                 clock(&time),
                 end,
+                pause,
                 csv_cell(direction),
                 number,
                 csv_cell(&record.name),
@@ -379,6 +407,7 @@ mod tests {
                 "Дата",
                 "Время",
                 "Окончание",
+                "Пауза",
                 "Направление",
                 "Номер",
                 "Имя",
@@ -395,26 +424,28 @@ mod tests {
         let lines: Vec<&str> = table.split("\r\n").collect();
         assert_eq!(
             lines[0],
-            "\u{feff}Дата;Время;Окончание;Направление;Номер;Имя;Длительность;Статус;Причина"
+            "\u{feff}Дата;Время;Окончание;Пауза;Направление;Номер;Имя;Длительность;Статус;Причина"
         );
-        // Newest first; the end has its date when it is on another day.
+        // Newest first; the end has its date when it is on another day;
+        // the pause runs from the end of the call before.
         assert_eq!(
             lines[1],
-            "19.11.2026;23:59:00;20.11.2026 00:01:05;Исходящий;=\"79203181933\";;0:02:00;Дозвон;"
+            "19.11.2026;23:59:00;20.11.2026 00:01:05;16:09:05;Исходящий;=\"79203181933\";;0:02:00;Дозвон;"
         );
         // A name with the separator is quoted.
         assert_eq!(
             lines[2],
-            "19.11.2026;06:47:40;07:49:55;Входящий;=\"4010\";\"Анна; бухгалтерия\";1:02:05;Дозвон;"
+            "19.11.2026;06:47:40;07:49:55;0:00:59;Входящий;=\"4010\";\"Анна; бухгалтерия\";1:02:05;Дозвон;"
         );
+        // The call before has no end noted: no pause.
         assert_eq!(
             lines[3],
-            "19.11.2026;06:46:40;06:46:41;Исходящий;=\"79203181933\";;;Ошибка;сервис недоступен (503)"
+            "19.11.2026;06:46:40;06:46:41;;Исходящий;=\"79203181933\";;;Ошибка;сервис недоступен (503)"
         );
         // An end that was not noted is an empty cell.
         assert_eq!(
             lines[4],
-            "19.11.2026;06:45:40;;Исходящий;=\"79203181933\";;0:00:30;Дозвон;"
+            "19.11.2026;06:45:40;;;Исходящий;=\"79203181933\";;0:00:30;Дозвон;"
         );
         assert_eq!(lines.len(), 6);
     }
@@ -530,6 +561,30 @@ mod tests {
         let old = History::parse("1\tout\t3\t4010\tАнна\tC:\\rec.wav\n");
         assert_eq!(old.records()[0].result, "");
         assert_eq!(old.records()[0].recording, "C:\\rec.wav");
+    }
+
+    #[test]
+    fn the_pause_between_calls_runs_from_one_end_to_the_next_start() {
+        let mut history = History::default();
+        let mut first = record(1_000, Direction::Outgoing, "1");
+        first.ended = 1_100;
+        history.add(first);
+        let mut second = record(1_160, Direction::Incoming, "2");
+        second.ended = 1_200;
+        history.add(second);
+        // On the other line while the second was still going.
+        history.add(record(1_150, Direction::Outgoing, "3"));
+        // Newest first: the overlapping call has no pause, the second one
+        // came a minute after the first ended, the first has none before.
+        assert_eq!(history.pause_before(0), None);
+        assert_eq!(history.pause_before(1), Some(60));
+        assert_eq!(history.pause_before(2), None);
+        assert_eq!(history.pause_before(3), None);
+        // A call before it without a noted end gives no pause.
+        let mut history = History::default();
+        history.add(record(1_000, Direction::Outgoing, "1"));
+        history.add(record(2_000, Direction::Outgoing, "2"));
+        assert_eq!(history.pause_before(0), None);
     }
 
     #[test]

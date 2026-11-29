@@ -248,6 +248,9 @@ struct PhoneWindow {
     tiny: bool,
     /// The keys shown during a call in a very low window.
     keys_in_call: bool,
+    /// When the last conversation ended: the dial page counts the time
+    /// since, until the next conversation ends.
+    talk_ended: Option<Instant>,
     microphone_off: bool,
     /// Asks the window to look again from other threads: the phone engine
     /// and the system dialogs call it when they have news.
@@ -581,6 +584,7 @@ impl PhoneWindow {
             account_draft: None,
             tiny: false,
             keys_in_call: false,
+            talk_ended: None,
             microphone_off: false,
             exiting: false,
             header_picture: saved.header_picture,
@@ -1067,6 +1071,10 @@ impl PhoneWindow {
         {
             return Duration::from_secs(1);
         }
+        // The timer after a conversation counts seconds on the dial page.
+        if self.talk_ended.is_some() && self.tab == Tab::Dialpad {
+            return Duration::from_secs(1);
+        }
         // Someone is at the window: the key sounds' speaker is kept ready.
         if ctx.input(|input| input.focused) {
             return Duration::from_secs(10);
@@ -1309,6 +1317,10 @@ impl PhoneWindow {
         if !call.incoming && dialable(&self.number) == dialable(&call.number) {
             self.number.clear();
             self.number_changed = true;
+        }
+        // A conversation ended: the timer after it starts again.
+        if call.connected.is_some() {
+            self.talk_ended = Some(Instant::now());
         }
         if !record {
             return;
@@ -1987,6 +1999,7 @@ format!("The exchange does not take the status ({why}): colleagues see only whet
                 tr!("Дата", "Date"),
                 tr!("Время", "Time"),
                 tr!("Окончание", "Ended"),
+                tr!("Пауза перед звонком", "Pause before the call"),
                 tr!("Направление", "Direction"),
                 tr!("Номер", "Number"),
                 tr!("Имя", "Name"),
@@ -2733,7 +2746,12 @@ format!("No password for {title}: switch off \"All accounts online\", choose it 
             (true, false) => 40.0,
             (false, true) => 52.0,
             (false, false) => 70.0,
-        } + if calls { 34.0 } else { 0.0 };
+        } + if calls { 34.0 } else { 0.0 }
+            + if dialling && self.talk_ended.is_some() {
+                24.0
+            } else {
+                0.0
+            };
         // In a very low window the keys of a call are hidden unless asked
         // for: the call's own buttons come first.
         let keys_shown = !tiny || idle || self.keys_in_call;
@@ -3600,6 +3618,45 @@ format!("No password for {title}: switch off \"All accounts online\", choose it 
         }
     }
 
+    /// "После разговора 1:23": the time since the last conversation ended,
+    /// counted on until the next one ends.
+    fn after_talk_timer(&self, ui: &mut egui::Ui, colors: &Palette) {
+        let Some(ended) = self.talk_ended else {
+            return;
+        };
+        let text = tr!(
+            format!(
+                "После разговора {}",
+                format_duration(ended.elapsed().as_secs())
+            ),
+            format!(
+                "Since the last call {}",
+                format_duration(ended.elapsed().as_secs())
+            ),
+        );
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                let font = egui::FontId::proportional(12.5);
+                let width = ui.fonts(|fonts| {
+                    fonts
+                        .layout_no_wrap(text.clone(), font.clone(), colors.weak)
+                        .size()
+                        .x
+                });
+                // The clock mark and the words, together in the middle.
+                ui.add_space(((ui.available_width() - width - 20.0) / 2.0).max(0.0));
+                let (spot, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                paint_icon_scaled(ui.painter(), Icon::Clock, spot.center(), colors.weak, 0.65);
+                ui.label(egui::RichText::new(text).font(font).color(colors.weak))
+                    .on_hover_text(tr!(
+                        "Сколько прошло после окончания последнего разговора",
+                        "How long it has been since the last conversation ended"
+                    ));
+            });
+        });
+    }
+
     fn dialpad_content(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, sizes: &PadSizes) {
         let colors = palette(self.light_theme);
         // The lines only matter once there is a call.
@@ -3614,6 +3671,7 @@ format!("No password for {title}: switch off \"All accounts online\", choose it 
         let idle = phase == Phase::Idle;
         if idle {
             self.number_field(ui, actions, &colors);
+            self.after_talk_timer(ui, &colors);
         } else {
             self.call_info(ui, phase);
         }
@@ -4075,7 +4133,18 @@ format!("No password for {title}: switch off \"All accounts online\", choose it 
                                     // Selectable with the mouse; a right click
                                     // offers to copy, save and call.
                                     let label = ui
-                                        .add(egui::Label::new(&who).truncate().selectable(true))
+                                        .add(
+                                            // The number stands out: larger,
+                                            // bold, in the text colour.
+                                            egui::Label::new(
+                                                egui::RichText::new(&who)
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(colors.text),
+                                            )
+                                            .truncate()
+                                            .selectable(true),
+                                        )
                                         .on_hover_text(&who);
                                     label.context_menu(|ui| {
                                         call_menu(
@@ -4096,11 +4165,21 @@ format!("No password for {title}: switch off \"All accounts online\", choose it 
                     } else {
                         String::new()
                     };
+                    // How long there was since the call before ended.
+                    let pause =
+                        self.history
+                            .pause_before(index)
+                            .map_or_else(String::new, |pause| {
+                                tr!(
+                                    format!(" · пауза {}", pause_text(pause)),
+                                    format!(" · pause {}", pause_text(pause)),
+                                )
+                            });
                     ui.horizontal_wrapped(|ui| {
                         let when = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(format!(
-                                    "{}{}{length}",
+                                    "{}{}{length}{pause}",
                                     format_timestamp(record.time, self.utc_offset),
                                     end_text(record.time, record.ended, self.utc_offset)
                                 ))
@@ -4888,17 +4967,11 @@ fn phase_text(phase: Phase) -> &'static str {
 fn end_reason_text(reason: EndReason) -> String {
     match reason {
         EndReason::Completed => tr!("разговор окончен", "call ended").to_owned(),
+        // The code with its standard name only, as the exchange sends it:
+        // `404 Not Found`.
         EndReason::Rejected(status) => match sip_status_text(status) {
-            // What the code means, then the code with its standard name,
-            // as MicroSIP shows it.
-            Some((russian, phrase)) => tr!(
-                format!("{russian} ({status} {phrase})"),
-                format!("{phrase} ({status})"),
-            ),
-            None => tr!(
-                format!("вызов не прошёл (код {status})"),
-                format!("call failed (code {status})"),
-            ),
+            Some((_, phrase)) => format!("{status} {phrase}"),
+            None => format!("SIP {status}"),
         },
         EndReason::Cancelled => tr!("отменён", "cancelled").to_owned(),
         EndReason::Timeout => tr!("нет ответа", "no answer").to_owned(),
@@ -4906,7 +4979,8 @@ fn end_reason_text(reason: EndReason) -> String {
     }
 }
 
-/// What a SIP answer code means: in Russian words, and its standard name
+/// What a SIP answer code means: in Russian words (kept for reference;
+/// the window shows the standard name only), and its standard name
 /// (RFC 3261 and later), which MicroSIP shows.
 fn sip_status_text(status: u16) -> Option<(&'static str, &'static str)> {
     Some(match status {
@@ -5156,6 +5230,19 @@ fn palette(light: bool) -> Palette {
             red: rgb(255, 69, 58),
         }
     }
+}
+
+/// A pause between calls: `0:35`, `1:02:05`, and with days `6 д 6:13`.
+fn pause_text(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    if days == 0 {
+        return format_duration(seconds);
+    }
+    let rest = seconds % 86_400;
+    tr!(
+        format!("{days} д {}:{:02}", rest / 3_600, rest % 3_600 / 60),
+        format!("{days} d {}:{:02}", rest / 3_600, rest % 3_600 / 60),
+    )
 }
 
 /// ` – 14:35` after the start of a call in the list: when it ended, with
@@ -6564,22 +6651,28 @@ mod tests {
     }
 
     #[test]
+    fn pauses_read_naturally_however_long() {
+        set_english(false);
+        assert_eq!(pause_text(35), "0:35");
+        assert_eq!(pause_text(3_725), "1:02:05");
+        assert_eq!(
+            pause_text(6 * 86_400 + 6 * 3_600 + 13 * 60 + 52),
+            "6 д 6:13"
+        );
+    }
+
+    #[test]
     fn failed_calls_say_what_the_code_means() {
+        // The code and its standard name, in either language.
         set_english(false);
         assert_eq!(
             end_reason_text(EndReason::Rejected(503)),
-            "сервис недоступен (503 Service Unavailable)"
+            "503 Service Unavailable"
         );
-        assert_eq!(
-            result_text("486").as_deref(),
-            Some("занято (486 Busy Here)")
-        );
-        assert_eq!(
-            end_reason_text(EndReason::Rejected(499)),
-            "вызов не прошёл (код 499)"
-        );
+        assert_eq!(result_text("486").as_deref(), Some("486 Busy Here"));
+        assert_eq!(end_reason_text(EndReason::Rejected(499)), "SIP 499");
         set_english(true);
-        assert_eq!(end_reason_text(EndReason::Rejected(404)), "Not Found (404)");
+        assert_eq!(end_reason_text(EndReason::Rejected(404)), "404 Not Found");
         set_english(false);
     }
 }
